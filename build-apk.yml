@@ -1,0 +1,29 @@
+name: Build APK
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Create Expo project and build
+        run: |
+          npx --yes create-expo-app@latest build --template blank --no-install
+          cp App.js build/App.js
+          cp app.json build/app.json
+          cd build
+          npm install
+          npx expo install expo-media-library
+          npx expo prebuild --platform android --no-install
+          cd android
+          ./gradlew assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: photo-swipe-apk
+          path: build/android/app/build/outputs/apk/release/*.apk
