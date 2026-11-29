@@ -17,9 +17,12 @@ jobs:
           npx --yes create-expo-app@latest build --template blank --no-install
           cp App.js build/App.js
           cp app.json build/app.json
+          node -e "const fs=require('fs');const j=JSON.parse(fs.readFileSync('app.json','utf8'));j.expo.android.versionCode=Number(process.env.GITHUB_RUN_NUMBER);fs.writeFileSync('build/app.json',JSON.stringify(j,null,2))"
+          cp icon.png build/icon.png
+          cp adaptive-icon.png build/adaptive-icon.png
           cd build
           npm install
-          npx expo install expo-media-library
+          npx expo install expo-media-library @react-native-async-storage/async-storage
           npx expo prebuild --platform android --no-install
           cd android
           ./gradlew assembleRelease
