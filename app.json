@@ -2,10 +2,18 @@
   "expo": {
     "name": "Photo Swipe Cleaner",
     "slug": "photo-swipe-cleaner",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
-    "android": { "package": "com.photoswipecleaner.app" },
+    "icon": "./icon.png",
+    "android": {
+      "package": "com.photoswipecleaner.app",
+      "versionCode": 2,
+      "adaptiveIcon": {
+        "foregroundImage": "./adaptive-icon.png",
+        "backgroundColor": "#12161b"
+      }
+    },
     "plugins": [
       ["expo-media-library", {
         "photosPermission": "Allow Photo Swipe Cleaner to access your photos.",
