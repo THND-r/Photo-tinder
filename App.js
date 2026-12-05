@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { View, Text, Image, Pressable, FlatList, Animated, PanResponder, Dimensions, StyleSheet, Alert, StatusBar, ActivityIndicator, BackHandler, AppState, Modal } from 'react-native';
+import { View, Text, Image, Pressable, FlatList, Animated, PanResponder, Dimensions, StyleSheet, Alert, StatusBar, ActivityIndicator, BackHandler, AppState, Modal, Linking } from 'react-native';
 import * as ML from 'expo-media-library/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -12,6 +12,13 @@ const C = { bg: '#12161b', card: '#1c222a', ink: '#eef1f4', mute: '#97a3b1', kee
 const fmt = t => (t ? new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'Unknown date');
 const ts = a => a.creationTime || a.modificationTime || 0;
 const sk = id => 'progress:' + id;
+const chkColor = at => { const d = (Date.now() - at) / 86400000; return d > 90 ? C.del : d > 30 ? '#f5c542' : C.keep; };
+const Chk = ({ item }) => (
+  <>
+    {item.checked ? <Text style={[s.chk, { color: chkColor(item.checked) }]}>Checked {fmt(item.checked)}</Text> : null}
+    {item.fresh ? <Text style={s.fresh}>{item.fresh} new since then</Text> : null}
+  </>
+);
 const ask = (title, msg, buttons) =>
   new Promise(res =>
     Alert.alert(title, msg, buttons.map(b => ({ text: b.text, style: b.style, onPress: () => res(b.v) })), { cancelable: true, onDismiss: () => res('x') })
@@ -32,6 +39,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [imgMap, setImgMap] = useState({});
   const [moveOpen, setMoveOpen] = useState(false);
+  const [errMap, setErrMap] = useState({});
   const pan = useRef(new Animated.Value(0)).current;
   const sc = useRef(new Animated.Value(1)).current;
   const tx = useRef(new Animated.Value(0)).current;
@@ -64,7 +72,20 @@ export default function App() {
       const full = [{ id: 'all', title: 'All photos', ...all }, ...shown];
       let kv = [];
       try { kv = await AsyncStorage.multiGet(full.map(a => 'checked:' + a.id)); } catch (e) {}
-      full.forEach((a, n) => { a.checked = kv[n] && kv[n][1] ? Number(kv[n][1]) : null; });
+      full.forEach((a, n) => {
+        const v = kv[n] && kv[n][1];
+        let c = null;
+        if (v) { try { const j = JSON.parse(v); c = typeof j === 'number' ? { at: j } : j; } catch (e) {} }
+        a.checked = c && c.at ? c.at : null;
+        a.newest = c && c.newest ? c.newest : null;
+      });
+      await Promise.all(full.map(async a => {
+        if (!a.newest) return;
+        try {
+          const r = await ML.getAssetsAsync({ album: a.id === 'all' ? undefined : a.id, mediaType: 'photo', first: 1, createdAfter: a.newest });
+          a.fresh = r.totalCount;
+        } catch (e) {}
+      }));
       setAlbums(full);
       setMsg('');
     } catch (e) { setMsg('Error: ' + e.message); }
@@ -73,6 +94,11 @@ export default function App() {
 
   function goAlbums() { setScreen('albums'); loadAlbums(); }
   function openReview() { setExcluded({}); setScreen('review'); }
+  function quietHelp() {
+    Alert.alert('Move photos without prompts', 'On Android 12 or newer, open Settings > Apps > Special app access > Media management apps and allow Photo Swipe Cleaner. The path varies by phone. This also removes Android’s own delete prompt, so the app asks you before deleting.', [
+      { text: 'Open app settings', onPress: () => Linking.openSettings() }, { text: 'Close' },
+    ]);
+  }
   function toggleView() {
     const v = view === 'grid' ? 'list' : 'grid';
     setView(v);
@@ -101,11 +127,12 @@ export default function App() {
     AsyncStorage.setItem(sk(album.id), JSON.stringify({
       posId: a ? a.id : null, posTime: a ? ts(a) : null, finished, queue: queue.map(x => x.id),
     })).catch(() => {});
-    if (finished && checkedRef.current !== album.id) {
+    if (finished && hist.length > 0 && checkedRef.current !== album.id) {
       checkedRef.current = album.id;
-      AsyncStorage.setItem('checked:' + album.id, String(Date.now())).catch(() => {});
+      const last = assets[assets.length - 1];
+      AsyncStorage.setItem('checked:' + album.id, JSON.stringify({ at: Date.now(), newest: last ? (last.creationTime || ts(last)) : 0 })).catch(() => {});
     }
-  }, [i, queue, screen, album, assets]);
+  }, [i, queue, screen, album, assets, hist]);
 
   function resetZoom() { z.s = 1; z.tx = 0; z.ty = 0; sc.setValue(1); tx.setValue(0); ty.setValue(0); }
   useEffect(() => { resetZoom(); }, [i]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -148,7 +175,7 @@ export default function App() {
         }
       }
       checkedRef.current = '';
-      setImgMap({}); setDecided(dm); setAlbum(al); setAssets(all); setI(start); setQueue(q); setHist([]); setExcluded({});
+      setImgMap({}); setErrMap({}); setDecided(dm); setAlbum(al); setAssets(all); setI(start); setQueue(q); setHist([]); setExcluded({});
       pan.setValue(0); setScreen('swipe');
     } catch (e) { Alert.alert('Could not open album', e.message); }
     setBusy(false);
@@ -236,6 +263,8 @@ export default function App() {
   async function purge() {
     const del = queue.filter(a => !excluded[a.id]);
     if (!del.length) { Alert.alert('Nothing to delete', 'Every queued photo is marked to keep.'); return; }
+    const go = await ask('Permanently delete ' + del.length + ' photos?', 'This cannot be undone.', [{ text: 'Delete', v: 'y', style: 'destructive' }, { text: 'Cancel', v: 'x', style: 'cancel' }]);
+    if (go !== 'y') return;
     try {
       const ok = await ML.deleteAssetsAsync(del.map(a => a.id));
       if (ok) {
@@ -255,6 +284,7 @@ export default function App() {
           <Pressable onPress={toggleView} style={s.toggle}><Text style={s.link}>{grid ? '☰ List' : '▦ Grid'}</Text></Pressable>
         </View>
         {msg ? <Text style={s.mute}>{msg}</Text> : null}
+        <Pressable onPress={quietHelp}><Text style={[s.mute, { marginBottom: 10 }]}>Moving photos asks for confirmation? Tap here.</Text></Pressable>
         {busy ? <ActivityIndicator color={C.ink} style={{ margin: 16 }} /> : null}
         <FlatList
           key={view}
@@ -270,13 +300,13 @@ export default function App() {
               </View>
               <Text style={s.rowT} numberOfLines={1}>{item.title}</Text>
               <Text style={s.mute}>{item.photoCount} photos</Text>
-              {item.checked ? <Text style={s.chk}>Checked {fmt(item.checked)}</Text> : null}
+              <Chk item={item} />
             </Pressable>
           ) : (
             <Pressable style={s.row} onPress={() => open(item)}>
               <View style={{ flex: 1 }}>
                 <Text style={s.rowT}>{item.title}</Text>
-                {item.checked ? <Text style={s.chk}>Checked {fmt(item.checked)}</Text> : null}
+                <Chk item={item} />
               </View>
               <Text style={s.mute}>{item.photoCount}</Text>
             </Pressable>
@@ -318,7 +348,7 @@ export default function App() {
   const rot = pan.interpolate({ inputRange: [-W, 0, W], outputRange: ['-15deg', '0deg', '15deg'] });
   const kOp = pan.interpolate({ inputRange: [0, 110], outputRange: [0, 1], extrapolate: 'clamp' });
   const dOp = pan.interpolate({ inputRange: [-110, 0], outputRange: [1, 0], extrapolate: 'clamp' });
-  const strip = [-3, -2, -1, 0, 1, 2, 3].map(o => i + o).filter(n => n >= 0 && n < assets.length);
+  const strip = [3, 2, 1, 0, -1, -2, -3].map(o => i + o).filter(n => n >= 0 && n < assets.length);
 
   return (
     <View style={s.root}>
@@ -327,7 +357,7 @@ export default function App() {
         <Pressable onPress={goAlbums}><Text style={s.link}>‹ Albums</Text></Pressable>
         <Text style={s.mute}>{Math.min(i + 1, assets.length)} / {assets.length}</Text>
         <Pressable onPress={openReview} disabled={!queue.length}>
-          <Text style={[s.link, { color: queue.length ? C.del : C.mute }]}>Delete {queue.length}/{LIMIT}</Text>
+          <Text style={[s.link, { color: queue.length ? C.del : C.mute }]}>Delete {queue.length}</Text>
         </Pressable>
       </View>
       {done ? (
@@ -355,7 +385,10 @@ export default function App() {
                   style={s.img}
                   resizeMode="contain"
                   onLoad={() => setImgMap(m => ({ ...m, [cur.id]: 'ok' }))}
-                  onError={() => setImgMap(m => ({ ...m, [cur.id]: 'err' }))}
+                  onError={e => {
+                    setImgMap(m => ({ ...m, [cur.id]: 'err' }));
+                    setErrMap(m => ({ ...m, [cur.id]: String((e && e.nativeEvent && e.nativeEvent.error) || 'unknown error') }));
+                  }}
                 />
               </Animated.View>
               {imgSt === 'loading' ? <ActivityIndicator color={C.mute} size="large" style={s.spin} pointerEvents="none" /> : null}
@@ -364,6 +397,7 @@ export default function App() {
                   <Text style={s.errT}>Can't load this photo</Text>
                   <Text style={s.mute}>It may be missing or damaged.</Text>
                   <Text style={[s.mute, { marginTop: 8 }]}>Swipe left to delete it, right to skip it.</Text>
+                  <Text style={[s.mute, { marginTop: 8, textAlign: 'center', paddingHorizontal: 16 }]}>Reason: {errMap[cur.id]}</Text>
                 </View>
               ) : null}
               <Animated.Text style={[s.stamp, { left: 16, color: C.keep, opacity: kOp }]}>KEEP</Animated.Text>
@@ -418,6 +452,7 @@ const s = StyleSheet.create({
   h1: { color: C.ink, fontSize: 28, fontWeight: '700', marginBottom: 12 },
   mute: { color: C.mute, fontSize: 14 },
   chk: { color: C.keep, fontSize: 13, marginTop: 2 },
+  fresh: { color: '#8ab4ff', fontSize: 13, marginTop: 2 },
   row: { backgroundColor: C.card, borderRadius: 12, padding: 16, marginBottom: 8, flexDirection: 'row', justifyContent: 'space-between' },
   rowT: { color: C.ink, fontSize: 16, marginTop: 6 },
   sq: { backgroundColor: C.card, borderRadius: 14, overflow: 'hidden' },
