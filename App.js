@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { View, Text, Image, Pressable, FlatList, Animated, PanResponder, Dimensions, StyleSheet, Alert, StatusBar, ActivityIndicator, BackHandler, AppState, Modal, Linking } from 'react-native';
+import { View, Text, Image, Pressable, FlatList, Animated, PanResponder, Dimensions, StyleSheet, Alert, StatusBar, ActivityIndicator, BackHandler, AppState, Modal, TextInput } from 'react-native';
 import * as ML from 'expo-media-library/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -7,6 +7,8 @@ const W = Dimensions.get('window').width;
 const TILE = Math.floor((W - 32 - 16) / 3);
 const ALB = Math.floor((W - 32 - 12) / 2);
 const LIMIT = 2000;
+const MOVE_LIMIT = 500;
+const H = Dimensions.get('window').height;
 const C = { bg: '#12161b', card: '#1c222a', ink: '#eef1f4', mute: '#97a3b1', keep: '#38c48c', del: '#ff6b61' };
 
 const fmt = t => (t ? new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'Unknown date');
@@ -40,10 +42,16 @@ export default function App() {
   const [imgMap, setImgMap] = useState({});
   const [moveOpen, setMoveOpen] = useState(false);
   const [errMap, setErrMap] = useState({});
+  const [mode, setMode] = useState('delete');
+  const [moveSel, setMoveSel] = useState([]);
+  const [moveItems, setMoveItems] = useState([]);
+  const [nameOpen, setNameOpen] = useState(false);
+  const [newName, setNewName] = useState('');
   const pan = useRef(new Animated.Value(0)).current;
   const sc = useRef(new Animated.Value(1)).current;
   const tx = useRef(new Animated.Value(0)).current;
   const ty = useRef(new Animated.Value(0)).current;
+  const py = useRef(new Animated.Value(0)).current;
   const z = useRef({ s: 1, tx: 0, ty: 0, d0: 0, s0: 1, tx0: 0, ty0: 0, pinched: false, moved: false, lp: null }).current;
   const act = useRef({});
   const screenRef = useRef(screen);
@@ -78,9 +86,10 @@ export default function App() {
         if (v) { try { const j = JSON.parse(v); c = typeof j === 'number' ? { at: j } : j; } catch (e) {} }
         a.checked = c && c.at ? c.at : null;
         a.newest = c && c.newest ? c.newest : null;
+        a.snap = !!(c && c.snap);
       });
       await Promise.all(full.map(async a => {
-        if (!a.newest) return;
+        if (!a.newest || a.snap) return;
         try {
           const r = await ML.getAssetsAsync({ album: a.id === 'all' ? undefined : a.id, mediaType: 'photo', first: 1, createdAfter: a.newest });
           a.fresh = r.totalCount;
@@ -88,17 +97,32 @@ export default function App() {
       }));
       setAlbums(full);
       setMsg('');
+      countFresh(full);
     } catch (e) { setMsg('Error: ' + e.message); }
     loadingRef.current = false;
   }, []);
 
+  async function countFresh(list) {
+    for (const a of list) {
+      if (!a.checked || !a.snap) continue;
+      try {
+        const raw = await AsyncStorage.getItem('seen:' + a.id);
+        if (!raw) continue;
+        const seen = new Set(JSON.parse(raw));
+        let n = 0, after;
+        for (;;) {
+          const r = await ML.getAssetsAsync({ album: a.id === 'all' ? undefined : a.id, mediaType: 'photo', first: 1000, after });
+          r.assets.forEach(x => { if (!seen.has(x.id)) n++; });
+          if (!r.hasNextPage) break;
+          after = r.endCursor;
+        }
+        setAlbums(prev => prev.map(p => (p.id === a.id ? { ...p, fresh: n } : p)));
+      } catch (e) {}
+    }
+  }
+
   function goAlbums() { setScreen('albums'); loadAlbums(); }
   function openReview() { setExcluded({}); setScreen('review'); }
-  function quietHelp() {
-    Alert.alert('Move photos without prompts', 'On Android 12 or newer, open Settings > Apps > Special app access > Media management apps and allow Photo Swipe Cleaner. The path varies by phone. This also removes Android’s own delete prompt, so the app asks you before deleting.', [
-      { text: 'Open app settings', onPress: () => Linking.openSettings() }, { text: 'Close' },
-    ]);
-  }
   function toggleView() {
     const v = view === 'grid' ? 'list' : 'grid';
     setView(v);
@@ -125,31 +149,55 @@ export default function App() {
     const a = assets[i];
     const finished = assets.length > 0 && i >= assets.length;
     AsyncStorage.setItem(sk(album.id), JSON.stringify({
-      posId: a ? a.id : null, posTime: a ? ts(a) : null, finished, queue: queue.map(x => x.id),
+      posId: a ? a.id : null, posTime: a ? ts(a) : null, finished, queue: queue.map(x => x.id), moveQ: moveSel.map(x => x.id),
     })).catch(() => {});
     if (finished && hist.length > 0 && checkedRef.current !== album.id) {
       checkedRef.current = album.id;
       const last = assets[assets.length - 1];
-      AsyncStorage.setItem('checked:' + album.id, JSON.stringify({ at: Date.now(), newest: last ? (last.creationTime || ts(last)) : 0 })).catch(() => {});
+      AsyncStorage.setItem('checked:' + album.id, JSON.stringify({ at: Date.now(), newest: last ? (last.creationTime || ts(last)) : 0, snap: true })).catch(() => {});
+      AsyncStorage.setItem('seen:' + album.id, JSON.stringify(assets.map(x => x.id))).catch(() => {});
     }
-  }, [i, queue, screen, album, assets, hist]);
+  }, [i, queue, screen, album, assets, hist, moveSel]);
 
   function resetZoom() { z.s = 1; z.tx = 0; z.ty = 0; sc.setValue(1); tx.setValue(0); ty.setValue(0); }
   useEffect(() => { resetZoom(); }, [i]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  async function fetchAll(al) {
+    let all = [], after;
+    for (;;) {
+      const r = await ML.getAssetsAsync({ album: al.id === 'all' ? undefined : al.id, mediaType: 'photo', first: 500, after, sortBy: [['creationTime', true]] });
+      all = all.concat(r.assets);
+      if (!r.hasNextPage) break;
+      after = r.endCursor;
+    }
+    all.sort((a, b) => ts(a) - ts(b) || String(a.filename).localeCompare(String(b.filename)));
+    return all;
+  }
+  function albumMenu(al) {
+    Alert.alert(al.title, undefined, [{ text: 'Mark as checked', onPress: () => markChecked(al) }, { text: 'Cancel', style: 'cancel' }]);
+  }
+  async function markChecked(al) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const all = await fetchAll(al);
+      let queueIds = [], moveIds = [];
+      try { const raw = await AsyncStorage.getItem(sk(al.id)); if (raw) { const sv = JSON.parse(raw); queueIds = sv.queue || []; moveIds = sv.moveQ || []; } } catch (e) {}
+      const last = all[all.length - 1];
+      await AsyncStorage.setItem(sk(al.id), JSON.stringify({ posId: null, posTime: null, finished: true, queue: queueIds, moveQ: moveIds }));
+      await AsyncStorage.setItem('checked:' + al.id, JSON.stringify({ at: Date.now(), newest: last ? (last.creationTime || ts(last)) : 0, snap: true }));
+      await AsyncStorage.setItem('seen:' + al.id, JSON.stringify(all.map(x => x.id)));
+      await loadAlbums();
+    } catch (e) { Alert.alert('Could not mark as checked', e.message); }
+    setBusy(false);
+  }
 
   async function open(al) {
     if (busy) return;
     setBusy(true);
     try {
-      let all = [], after;
-      for (;;) {
-        const r = await ML.getAssetsAsync({ album: al.id === 'all' ? undefined : al.id, mediaType: 'photo', first: 500, after, sortBy: [['creationTime', true]] });
-        all = all.concat(r.assets);
-        if (!r.hasNextPage) break;
-        after = r.endCursor;
-      }
-      all.sort((a, b) => ts(a) - ts(b) || String(a.filename).localeCompare(String(b.filename)));
-      let start = 0, q = [], dm = {}, saved = null;
+      const all = await fetchAll(al);
+      let start = 0, q = [], mq = [], dm = {}, saved = null;
       try { const raw = await AsyncStorage.getItem(sk(al.id)); if (raw) saved = JSON.parse(raw); } catch (e) {}
       if (saved && (saved.posId || saved.finished || (saved.queue && saved.queue.length))) {
         let idx = saved.finished ? all.length : all.findIndex(a => a.id === saved.posId);
@@ -169,13 +217,15 @@ export default function App() {
         if (c === 'x') { setBusy(false); return; }
         if (c === 'c') {
           start = idx; q = qq;
-          const inQ = {};
+          mq = (saved.moveQ || []).map(id => byId[id]).filter(Boolean);
+          const inQ = {}, inM = {};
           qq.forEach(a => { inQ[a.id] = 1; });
-          all.slice(Math.max(0, idx - 3), idx).forEach(a => { dm[a.id] = inQ[a.id] ? 'd' : 'k'; });
+          mq.forEach(a => { inM[a.id] = 1; });
+          all.slice(Math.max(0, idx - 3), idx).forEach(a => { dm[a.id] = inQ[a.id] ? 'd' : inM[a.id] ? 's' : 'k'; });
         }
       }
       checkedRef.current = '';
-      setImgMap({}); setErrMap({}); setDecided(dm); setAlbum(al); setAssets(all); setI(start); setQueue(q); setHist([]); setExcluded({});
+      setMode('delete'); setMoveSel(mq); setImgMap({}); setErrMap({}); setDecided(dm); setAlbum(al); setAssets(all); setI(start); setQueue(q); setHist([]); setExcluded({});
       pan.setValue(0); setScreen('swipe');
     } catch (e) { Alert.alert('Could not open album', e.message); }
     setBusy(false);
@@ -189,13 +239,19 @@ export default function App() {
   function decide(dir) {
     const a = assets[i];
     if (!a) return;
-    if (dir < 0) {
+    const move = mode === 'move';
+    const action = !move ? (dir > 0 ? 'keep' : 'del') : dir === 'u' ? 'del' : dir > 0 ? 'sel' : 'skip';
+    if (action === 'del') {
       if (queue.length >= LIMIT) { showFull(); return; }
       setQueue(q => [...q, a]);
       if (queue.length + 1 >= LIMIT) setTimeout(showFull, 300);
     }
-    setDecided(m => ({ ...m, [a.id]: dir < 0 ? 'd' : 'k' }));
-    setHist(h => [...h, { a, del: dir < 0 }]);
+    if (action === 'sel') {
+      if (moveSel.length >= MOVE_LIMIT) { Alert.alert('Move selection is full', 'You can select at most ' + MOVE_LIMIT + ' photos. Move them before you continue.'); return; }
+      setMoveSel(m => [...m, a]);
+    }
+    setDecided(m => ({ ...m, [a.id]: { del: 'd', sel: 's', keep: 'k', skip: 'p' }[action] }));
+    setHist(h => [...h, { a, action }]);
     setI(n => n + 1);
   }
   function undo() {
@@ -203,29 +259,61 @@ export default function App() {
     const l = hist[hist.length - 1];
     setHist(h => h.slice(0, -1));
     setDecided(m => { const n = { ...m }; delete n[l.a.id]; return n; });
-    if (l.del) setQueue(q => q.filter(x => x.id !== l.a.id));
+    if (l.action === 'del') setQueue(q => q.filter(x => x.id !== l.a.id));
+    if (l.action === 'sel') setMoveSel(m => m.filter(x => x.id !== l.a.id));
     setI(n => n - 1);
   }
-  function springBack() { Animated.spring(pan, { toValue: 0, useNativeDriver: false }).start(); }
+  function springBack() {
+    Animated.spring(pan, { toValue: 0, useNativeDriver: false }).start();
+    Animated.spring(py, { toValue: 0, useNativeDriver: false }).start();
+  }
   function fling(dir) {
     if (flinging.current) return;
-    if (dir < 0 && queue.length >= LIMIT) { showFull(); springBack(); return; }
+    const move = mode === 'move';
+    const willDelete = move ? dir === 'u' : dir < 0;
+    if (willDelete && queue.length >= LIMIT) { showFull(); springBack(); return; }
+    if (move && dir !== 'u' && dir > 0 && moveSel.length >= MOVE_LIMIT) {
+      Alert.alert('Move selection is full', 'You can select at most ' + MOVE_LIMIT + ' photos. Move them before you continue.');
+      springBack();
+      return;
+    }
     flinging.current = true;
-    Animated.timing(pan, { toValue: dir * W * 1.2, duration: 180, useNativeDriver: false }).start(() => {
+    const anim = dir === 'u'
+      ? Animated.timing(py, { toValue: -H * 1.2, duration: 180, useNativeDriver: false })
+      : Animated.timing(pan, { toValue: dir * W * 1.2, duration: 180, useNativeDriver: false });
+    anim.start(() => {
       act.current.decide(dir);
-      requestAnimationFrame(() => requestAnimationFrame(() => { pan.setValue(0); flinging.current = false; }));
+      requestAnimationFrame(() => requestAnimationFrame(() => { pan.setValue(0); py.setValue(0); flinging.current = false; }));
     });
   }
-  async function moveTo(target) {
-    const a = assets[i];
+  function openMove(items) {
+    if (!items.length) return;
+    setMoveItems(items);
+    setMoveOpen(true);
+  }
+  function pickAlbum(item) {
+    if (item.id === '__new') { setMoveOpen(false); setNewName(''); setNameOpen(true); } else doMove(item);
+  }
+  async function doMove(target, name) {
+    const items = moveItems;
     setMoveOpen(false);
-    if (!a) return;
+    setNameOpen(false);
+    if (!items.length) return;
     try {
-      const ok = await ML.addAssetsToAlbumAsync([a.id], target.id, false);
-      if (ok) decide(1);
+      let al = target, rest = items;
+      if (name) { al = await ML.createAlbumAsync(name, items[0].id, false); rest = items.slice(1); }
+      let ok = true;
+      if (rest.length) ok = await ML.addAssetsToAlbumAsync(rest.map(x => x.id), al.id, false);
+      if (!ok) return;
+      if (items.length === 1 && assets[i] && items[0].id === assets[i].id) decide(mode === 'move' ? -1 : 1);
+      else {
+        const ids = {};
+        items.forEach(x => { ids[x.id] = 1; });
+        setMoveSel(m => m.filter(x => !ids[x.id]));
+      }
     } catch (e) { Alert.alert('Not moved', e.message); }
   }
-  act.current = { decide, fling, longPress: () => setMoveOpen(true) };
+  act.current = { decide, fling, mode, longPress: () => openMove(assets[i] ? [assets[i]] : []) };
 
   const resp = useRef(PanResponder.create({
     onStartShouldSetPanResponder: () => !flinging.current,
@@ -246,13 +334,17 @@ export default function App() {
       } else if (z.s > 1.02) {
         z.tx = z.tx0 + g.dx; z.ty = z.ty0 + g.dy;
         tx.setValue(z.tx); ty.setValue(z.ty);
-      } else if (!z.pinched) pan.setValue(g.dx);
+      } else if (!z.pinched) {
+        pan.setValue(g.dx);
+        if (act.current.mode === 'move') py.setValue(Math.min(0, g.dy));
+      }
     },
     onPanResponderRelease: (_, g) => {
       clearTimeout(z.lp);
       if (z.s <= 1.02) {
         resetZoom();
-        if (!z.pinched && g.dx > 110) act.current.fling(1);
+        if (!z.pinched && act.current.mode === 'move' && g.dy < -110 && Math.abs(g.dy) > Math.abs(g.dx)) act.current.fling('u');
+        else if (!z.pinched && g.dx > 110) act.current.fling(1);
         else if (!z.pinched && g.dx < -110) act.current.fling(-1);
         else springBack();
       }
@@ -263,8 +355,6 @@ export default function App() {
   async function purge() {
     const del = queue.filter(a => !excluded[a.id]);
     if (!del.length) { Alert.alert('Nothing to delete', 'Every queued photo is marked to keep.'); return; }
-    const go = await ask('Permanently delete ' + del.length + ' photos?', 'This cannot be undone.', [{ text: 'Delete', v: 'y', style: 'destructive' }, { text: 'Cancel', v: 'x', style: 'cancel' }]);
-    if (go !== 'y') return;
     try {
       const ok = await ML.deleteAssetsAsync(del.map(a => a.id));
       if (ok) {
@@ -284,7 +374,6 @@ export default function App() {
           <Pressable onPress={toggleView} style={s.toggle}><Text style={s.link}>{grid ? '☰ List' : '▦ Grid'}</Text></Pressable>
         </View>
         {msg ? <Text style={s.mute}>{msg}</Text> : null}
-        <Pressable onPress={quietHelp}><Text style={[s.mute, { marginBottom: 10 }]}>Moving photos asks for confirmation? Tap here.</Text></Pressable>
         {busy ? <ActivityIndicator color={C.ink} style={{ margin: 16 }} /> : null}
         <FlatList
           key={view}
@@ -294,7 +383,7 @@ export default function App() {
           keyExtractor={a => String(a.id)}
           contentContainerStyle={{ paddingBottom: 56 }}
           renderItem={({ item }) => grid ? (
-            <Pressable style={{ width: ALB, marginBottom: 12 }} onPress={() => open(item)}>
+            <Pressable style={{ width: ALB, marginBottom: 12 }} onPress={() => open(item)} onLongPress={() => albumMenu(item)}>
               <View style={[s.sq, { width: ALB, height: ALB }]}>
                 {item.cover ? <Image source={{ uri: item.cover }} style={{ width: ALB, height: ALB }} /> : null}
               </View>
@@ -303,7 +392,7 @@ export default function App() {
               <Chk item={item} />
             </Pressable>
           ) : (
-            <Pressable style={s.row} onPress={() => open(item)}>
+            <Pressable style={s.row} onPress={() => open(item)} onLongPress={() => albumMenu(item)}>
               <View style={{ flex: 1 }}>
                 <Text style={s.rowT}>{item.title}</Text>
                 <Chk item={item} />
@@ -347,6 +436,7 @@ export default function App() {
   const imgSt = cur ? imgMap[cur.id] || 'loading' : 'loading';
   const rot = pan.interpolate({ inputRange: [-W, 0, W], outputRange: ['-15deg', '0deg', '15deg'] });
   const kOp = pan.interpolate({ inputRange: [0, 110], outputRange: [0, 1], extrapolate: 'clamp' });
+  const uOp = py.interpolate({ inputRange: [-110, 0], outputRange: [1, 0], extrapolate: 'clamp' });
   const dOp = pan.interpolate({ inputRange: [-110, 0], outputRange: [1, 0], extrapolate: 'clamp' });
   const strip = [3, 2, 1, 0, -1, -2, -3].map(o => i + o).filter(n => n >= 0 && n < assets.length);
 
@@ -360,12 +450,25 @@ export default function App() {
           <Text style={[s.link, { color: queue.length ? C.del : C.mute }]}>Delete {queue.length}</Text>
         </Pressable>
       </View>
+      {!done ? (
+        <View style={s.top}>
+          <Pressable style={s.toggle} onPress={() => setMode(m => (m === 'move' ? 'delete' : 'move'))}><Text style={s.link}>{mode === 'move' ? 'Move mode' : 'Delete mode'} ⇄</Text></Pressable>
+          {mode === 'move' ? (
+            <Pressable style={s.toggle} onPress={() => openMove(moveSel)} disabled={!moveSel.length}>
+              <Text style={[s.link, { color: moveSel.length ? '#8ab4ff' : C.mute }]}>Move {moveSel.length}</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
       {done ? (
         <View style={s.center}>
           <Text style={s.h1}>{assets.length ? 'Album finished' : 'No photos here'}</Text>
           <Text style={s.mute}>{queue.length} photos are waiting to be deleted.</Text>
           {queue.length ? (
             <Pressable style={[s.btn, { backgroundColor: C.del }]} onPress={openReview}><Text style={s.btnT}>Review and delete {queue.length}</Text></Pressable>
+          ) : null}
+          {moveSel.length ? (
+            <Pressable style={[s.btn, { backgroundColor: '#2b4a7a' }]} onPress={() => openMove(moveSel)}><Text style={s.btnT}>Move {moveSel.length} selected</Text></Pressable>
           ) : null}
           <Pressable style={s.btn} onPress={undo}><Text style={s.btnT}>Undo last</Text></Pressable>
         </View>
@@ -377,7 +480,7 @@ export default function App() {
                 <Image key={nxt.id} source={{ uri: nxt.uri }} style={s.img} resizeMode="contain" />
               </View>
             ) : null}
-            <Animated.View {...resp.panHandlers} style={[s.card, { transform: [{ translateX: pan }, { rotate: rot }] }]}>
+            <Animated.View {...resp.panHandlers} style={[s.card, { transform: [{ translateX: pan }, { translateY: py }, { rotate: rot }] }]}>
               <Animated.View style={{ flex: 1, transform: [{ translateX: tx }, { translateY: ty }, { scale: sc }] }}>
                 <Image
                   key={cur.id}
@@ -400,18 +503,20 @@ export default function App() {
                   <Text style={[s.mute, { marginTop: 8, textAlign: 'center', paddingHorizontal: 16 }]}>Reason: {errMap[cur.id]}</Text>
                 </View>
               ) : null}
-              <Animated.Text style={[s.stamp, { left: 16, color: C.keep, opacity: kOp }]}>KEEP</Animated.Text>
-              <Animated.Text style={[s.stamp, { right: 16, color: C.del, opacity: dOp }]}>DELETE</Animated.Text>
+              <Animated.Text style={[s.stamp, { left: 16, color: mode === 'move' ? '#8ab4ff' : C.keep, opacity: kOp }]}>{mode === 'move' ? 'SELECT' : 'KEEP'}</Animated.Text>
+              <Animated.Text style={[s.stamp, { right: 16, color: mode === 'move' ? C.mute : C.del, opacity: dOp }]}>{mode === 'move' ? 'SKIP' : 'DELETE'}</Animated.Text>
+              {mode === 'move' ? <Animated.Text style={[s.stamp, { alignSelf: 'center', top: 60, color: C.del, opacity: uOp }]}>DELETE</Animated.Text> : null}
             </Animated.View>
           </View>
           <View style={s.strip}>
             {strip.map(n => {
               const a = assets[n];
               const st = n < i ? decided[a.id] : null;
+              const tintC = { d: 'rgba(214,69,61,0.6)', k: 'rgba(31,157,107,0.55)', s: 'rgba(138,180,255,0.6)' }[st];
               return (
                 <View key={a.id} style={[s.th, n === i && s.thCur]}>
                   <Image source={{ uri: a.uri }} style={s.thImg} />
-                  {st ? <View style={[s.tint, { backgroundColor: st === 'd' ? 'rgba(214,69,61,0.6)' : 'rgba(31,157,107,0.55)' }]} /> : null}
+                  {tintC ? <View style={[s.tint, { backgroundColor: tintC }]} /> : null}
                 </View>
               );
             })}
@@ -423,23 +528,33 @@ export default function App() {
             <Pressable style={[s.round, s.small]} onPress={undo}><Text style={[s.rt, { color: C.ink, fontSize: 20 }]}>↺</Text></Pressable>
             <Pressable style={[s.round, { borderColor: C.keep }]} onPress={() => fling(1)}><Text style={[s.rt, { color: C.keep }]}>✓</Text></Pressable>
           </View>
-          <Text style={[s.mute, { textAlign: 'center', paddingBottom: 56 }]}>Swipe left to queue, pinch to zoom, hold to move.</Text>
+          <Text style={[s.mute, { textAlign: 'center', paddingBottom: 56 }]}>{mode === 'move' ? 'Right: select · Left: skip · Up: delete · Hold: move this photo' : 'Swipe left to queue, pinch to zoom, hold to move.'}</Text>
         </>
       )}
       <Modal visible={moveOpen} transparent animationType="slide" onRequestClose={() => setMoveOpen(false)}>
         <View style={s.modalBg}>
           <View style={s.sheet}>
-            <Text style={s.h1}>Move this photo to…</Text>
+            <Text style={s.h1}>Move {moveItems.length} {moveItems.length === 1 ? 'photo' : 'photos'} to…</Text>
             <FlatList
-              data={albums.filter(a => a.id !== 'all' && (!album || a.id !== album.id))}
+              data={[{ id: '__new', title: '＋ New album…' }, ...albums.filter(a => a.id !== 'all' && (!album || a.id !== album.id))]}
               keyExtractor={a => String(a.id)}
               renderItem={({ item }) => (
-                <Pressable style={s.row} onPress={() => moveTo(item)}>
+                <Pressable style={s.row} onPress={() => pickAlbum(item)}>
                   <Text style={s.rowT}>{item.title}</Text>
                 </Pressable>
               )}
             />
             <Pressable style={[s.btn, { alignItems: 'center', marginBottom: 40 }]} onPress={() => setMoveOpen(false)}><Text style={s.btnT}>Cancel</Text></Pressable>
+          </View>
+        </View>
+      </Modal>
+      <Modal visible={nameOpen} transparent animationType="fade" onRequestClose={() => setNameOpen(false)}>
+        <View style={[s.modalBg, { justifyContent: 'center', padding: 24 }]}>
+          <View style={s.sheet}>
+            <Text style={s.h1}>New album</Text>
+            <TextInput value={newName} onChangeText={setNewName} placeholder="Album name" placeholderTextColor={C.mute} style={s.input} autoFocus />
+            <Pressable style={[s.btn, { alignItems: 'center' }]} onPress={() => { const n = newName.trim(); if (n) doMove(null, n); }}><Text style={s.btnT}>Create and move</Text></Pressable>
+            <Pressable style={[s.btn, { alignItems: 'center' }]} onPress={() => setNameOpen(false)}><Text style={s.btnT}>Cancel</Text></Pressable>
           </View>
         </View>
       </Modal>
@@ -482,5 +597,6 @@ const s = StyleSheet.create({
   btnT: { color: C.ink, fontSize: 16, fontWeight: '600' },
   tileKeep: { position: 'absolute', top: TILE / 2 - 10, left: 0, right: 0, textAlign: 'center', color: C.keep, fontWeight: '800', fontSize: 16 },
   modalBg: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end' },
+  input: { backgroundColor: C.card, color: C.ink, borderRadius: 12, padding: 12, fontSize: 16, marginBottom: 8 },
   sheet: { backgroundColor: C.bg, borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 16, maxHeight: '75%' },
 });
