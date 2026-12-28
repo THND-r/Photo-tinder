@@ -14,6 +14,7 @@ const C = { bg: '#12161b', card: '#1c222a', ink: '#eef1f4', mute: '#97a3b1', kee
 const fmt = t => (t ? new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'Unknown date');
 const ts = a => a.creationTime || a.modificationTime || 0;
 const sk = id => 'progress:' + id;
+const pkey = al => sk(al.id + (al.recent ? ':30d' : ''));
 const chkColor = at => { const d = (Date.now() - at) / 86400000; return d > 90 ? C.del : d > 30 ? '#f5c542' : C.keep; };
 const Chk = ({ item }) => (
   <>
@@ -148,10 +149,10 @@ export default function App() {
     if (screen === 'albums' || !album) return;
     const a = assets[i];
     const finished = assets.length > 0 && i >= assets.length;
-    AsyncStorage.setItem(sk(album.id), JSON.stringify({
+    AsyncStorage.setItem(pkey(album), JSON.stringify({
       posId: a ? a.id : null, posTime: a ? ts(a) : null, finished, queue: queue.map(x => x.id), moveQ: moveSel.map(x => x.id),
     })).catch(() => {});
-    if (finished && hist.length > 0 && checkedRef.current !== album.id) {
+    if (finished && !album.recent && hist.length > 0 && checkedRef.current !== album.id) {
       checkedRef.current = album.id;
       const last = assets[assets.length - 1];
       AsyncStorage.setItem('checked:' + album.id, JSON.stringify({ at: Date.now(), newest: last ? (last.creationTime || ts(last)) : 0, snap: true })).catch(() => {});
@@ -162,19 +163,23 @@ export default function App() {
   function resetZoom() { z.s = 1; z.tx = 0; z.ty = 0; sc.setValue(1); tx.setValue(0); ty.setValue(0); }
   useEffect(() => { resetZoom(); }, [i]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  async function fetchAll(al) {
+  async function fetchAll(al, since) {
     let all = [], after;
     for (;;) {
-      const r = await ML.getAssetsAsync({ album: al.id === 'all' ? undefined : al.id, mediaType: 'photo', first: 500, after, sortBy: [['creationTime', true]] });
+      const r = await ML.getAssetsAsync({ album: al.id === 'all' ? undefined : al.id, mediaType: 'photo', first: 500, after, sortBy: [['creationTime', true]], ...(since ? { createdAfter: since } : {}) });
       all = all.concat(r.assets);
       if (!r.hasNextPage) break;
       after = r.endCursor;
     }
     all.sort((a, b) => ts(a) - ts(b) || String(a.filename).localeCompare(String(b.filename)));
-    return all;
+    return since ? all.filter(a => ts(a) >= since) : all;
   }
   function albumMenu(al) {
-    Alert.alert(al.title, undefined, [{ text: 'Mark as checked', onPress: () => markChecked(al) }, { text: 'Cancel', style: 'cancel' }]);
+    Alert.alert(al.title, undefined, [
+      { text: 'Mark as checked', onPress: () => markChecked(al) },
+      { text: 'Review last 30 days', onPress: () => open({ ...al, recent: true }) },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
   }
   async function markChecked(al) {
     if (busy) return;
@@ -196,9 +201,10 @@ export default function App() {
     if (busy) return;
     setBusy(true);
     try {
-      const all = await fetchAll(al);
+      const all = await fetchAll(al, al.recent ? Date.now() - 30 * 86400000 : 0);
+      if (al.recent && !all.length) { Alert.alert('No photos', 'There are no photos from the last 30 days in this album.'); setBusy(false); return; }
       let start = 0, q = [], mq = [], dm = {}, saved = null;
-      try { const raw = await AsyncStorage.getItem(sk(al.id)); if (raw) saved = JSON.parse(raw); } catch (e) {}
+      try { const raw = await AsyncStorage.getItem(pkey(al)); if (raw) saved = JSON.parse(raw); } catch (e) {}
       if (saved && (saved.posId || saved.finished || (saved.queue && saved.queue.length))) {
         let idx = saved.finished ? all.length : all.findIndex(a => a.id === saved.posId);
         if (idx < 0 && saved.posTime != null) {
@@ -209,9 +215,23 @@ export default function App() {
         const byId = {};
         all.forEach(a => { byId[a.id] = a; });
         const qq = (saved.queue || []).map(id => byId[id]).filter(Boolean);
+        let msgTxt = `You stopped at photo ${Math.min(idx + 1, all.length)} of ${all.length}. ${qq.length} photos are queued for deletion. Starting over clears that queue.`;
+        if (saved.finished && !al.recent) {
+          let seen = null, newestAt = null;
+          try { const r = await AsyncStorage.getItem('seen:' + al.id); if (r) seen = new Set(JSON.parse(r)); } catch (e) {}
+          if (!seen) {
+            try { const r = await AsyncStorage.getItem('checked:' + al.id); if (r) { const j = JSON.parse(r); if (j && j.newest) newestAt = j.newest; } } catch (e) {}
+          }
+          const isNew = a => (seen ? !seen.has(a.id) : newestAt != null && (a.creationTime || ts(a)) > newestAt);
+          const nNew = all.filter(isNew).length;
+          if (nNew > 0) {
+            idx = all.findIndex(isNew);
+            msgTxt = `${nNew} new ${nNew === 1 ? 'photo' : 'photos'} since you last finished. Continue starts at the first new one (photo ${idx + 1} of ${all.length}). ${qq.length} photos are queued for deletion. Starting over clears that queue.`;
+          }
+        }
         const c = await ask(
           'Continue where you left off?',
-          `You stopped at photo ${Math.min(idx + 1, all.length)} of ${all.length}. ${qq.length} photos are queued for deletion. Starting over clears that queue.`,
+          msgTxt,
           [{ text: 'Continue', v: 'c' }, { text: 'Start over', v: 'r', style: 'destructive' }, { text: 'Cancel', v: 'x', style: 'cancel' }]
         );
         if (c === 'x') { setBusy(false); return; }
@@ -445,7 +465,7 @@ export default function App() {
       <StatusBar barStyle="light-content" />
       <View style={s.top}>
         <Pressable onPress={goAlbums}><Text style={s.link}>‹ Albums</Text></Pressable>
-        <Text style={s.mute}>{Math.min(i + 1, assets.length)} / {assets.length}</Text>
+        <Text style={s.mute}>{Math.min(i + 1, assets.length)} / {assets.length}{album && album.recent ? ' · 30 days' : ''}</Text>
         <Pressable onPress={openReview} disabled={!queue.length}>
           <Text style={[s.link, { color: queue.length ? C.del : C.mute }]}>Delete {queue.length}</Text>
         </Pressable>
